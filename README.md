@@ -57,7 +57,7 @@ First create the actual, valid config and CSS under your MagicMirror directory. 
 
 ```sh
 cd ~/MM-ConfigSwitcher
-python3 switcher.py add sm2027 --label "SM i Judo 2027" \
+python3 switcher.py add sm2027 --label "JUDO-SM 2027" \
     --config config/config-sm2027.js --css config/custom-sm2027.css --health-port 8080
 python3 switcher.py check sm2027
 ```
