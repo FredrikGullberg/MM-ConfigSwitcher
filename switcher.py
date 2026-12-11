@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 STATE = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home()/".config"))) / "mm-configswitcher"
 USER_UNITS = STATE.parent / "systemd/user"
 CONFIG = STATE / "profiles.json"
@@ -210,22 +210,49 @@ def assert_installed(cfg):
     if not p.is_file() or p.read_text() != dropin_text():
         raise SwitchError("Expected managed systemd drop-in not found. Run install first.")
 
-def recover(cfg):
-    if not PENDING.exists():
-        return False
-    previous = read_json(PENDING)["previous"]
+def pending_profiles(cfg):
+    record = read_json(PENDING)
+    if not isinstance(record, dict):
+        raise SwitchError("Invalid pending transaction")
+    previous, target = record.get("previous"), record.get("target")
+    if any(not isinstance(n, str) or n not in cfg["profiles"] for n in (previous, target)):
+        raise SwitchError("Unknown profile in pending transaction; inspect state manually")
+    return previous, target
+
+def rollback(cfg):
+    previous, _ = pending_profiles(cfg)
     profile = validate(cfg, previous)
     atomic(ENV, profile_env(previous, profile))
     restart(cfg, profile)
     PENDING.unlink()
-    return True
+    return "Previous profile restored: " + previous
+
+def recover(cfg):
+    """Reconcile a transaction under the caller's lock, without restarting a healthy service."""
+    if not PENDING.exists():
+        return None
+    previous, target = pending_profiles(cfg)
+    name = selected()
+    if name not in (previous, target):
+        raise SwitchError("Selected profile differs from pending transaction; inspect state manually")
+    profile = validate(cfg, name)
+    # Do not accept a mismatched EnvironmentFile even if the old process works.
+    if ENV.read_text() != profile_env(name, profile):
+        raise SwitchError("Pending EnvironmentFile differs from profile settings; inspect state manually")
+    state = service_state(cfg)
+    if state.get("ActiveState") in ("active", "activating") and wait_ready(cfg, profile):
+        PENDING.unlink()
+        return "Pending transaction reconciled; healthy profile retained: " + name
+    # Prefer the last confirmed profile after an incomplete or unhealthy switch.
+    # This also starts it if the service has stopped. No unbounded retries.
+    return rollback(cfg)
 
 def activate(name):
     with locked():
         cfg = settings()
         assert_installed(cfg)
         if PENDING.exists():
-            raise SwitchError("Interrupted switch detected. Run recover first.")
+            print("Automatic recovery: " + recover(cfg), file=sys.stderr, flush=True)
         profile = validate(cfg, name)
         previous = selected()
         if previous not in cfg["profiles"]:
@@ -237,9 +264,9 @@ def activate(name):
             restart(cfg, profile)
         except Exception as exc:
             try:
-                recover(cfg)
-            except Exception as rollback:
-                raise SwitchError("Switch failed; rollback also failed. Pending record retained. Run recover after fixing service.") from rollback
+                rollback(cfg)
+            except Exception as rollback_error:
+                raise SwitchError("Switch failed; rollback also failed. Pending record retained. Run recover after fixing service.") from rollback_error
             raise SwitchError("Switch failed; previous profile restored.") from exc
         PENDING.unlink()
         return name
@@ -353,7 +380,7 @@ def page(message="", error=False):
                      '<button type="submit"'+(' class="active"' if active else '')+'>'+('Restart' if active else 'Activate')+'</button></form></article>')
     notice='<p role="status" class="'+("error" if error else "notice")+'">'+esc(message)+'</p>' if message else ""
     if info["pending"]:
-        notice+='<p class="error">Interrupted switch. <code>switcher.py recover</code> is required via SSH.</p>'
+        notice+='<p class="error">Unresolved switch. The next activation attempts automatic recovery; use <code>mm-switch recover</code> via SSH for diagnosis if needed.</p>'
     state=esc(info["systemd"].get("ActiveState","unknown"))
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MM-ConfigSwitcher</title><style>
 body{margin:0;background:#111820;color:#eff4fa;font:16px system-ui,sans-serif}main{max-width:720px;margin:auto;padding:32px 20px}h1{font-size:28px;margin:0}header{margin-bottom:24px}small,p{color:#b1bdca}article{background:#1c2835;border:1px solid #334355;border-radius:12px;padding:18px;margin:12px 0;display:flex;align-items:center;justify-content:space-between;gap:12px}h2{margin:0 0 4px;font-size:18px}button{background:#d8e7ff;color:#132030;border:0;border-radius:8px;padding:12px 18px;font-weight:650;cursor:pointer}.active{background:#263e45;color:#a5e7bf}.notice,.error{padding:12px;border:1px solid #466052;border-radius:8px}.error{border-color:#9f6464;color:#ffbbbb}footer{margin-top:28px;font-size:13px;color:#a7b3c1}code{overflow-wrap:anywhere}</style></head><body><main><header><h1>MM-ConfigSwitcher</h1><p>Selected: """+esc(str(info["selected"]))+" · MagicMirror: "+state+"</p></header>"+notice+"".join(cards)+"<footer>Version "+VERSION+" · Local administration</footer></main></body></html>"
@@ -422,6 +449,17 @@ def serve():
     settings()
     if not TOKEN.is_file():
         raise SwitchError("Missing web password")
+    # One reconciliation attempt on web-service startup (including boot).
+    # Never enter a restart loop when recovery fails; leave the journal and
+    # pending record available for diagnosis and allow the web UI to start.
+    try:
+        with locked():
+            cfg=settings()
+            if PENDING.exists():
+                assert_installed(cfg)
+                print("Automatic recovery: " + recover(cfg), flush=True)
+    except (SwitchError,OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
+        print("Automatic recovery failed: " + str(exc), file=sys.stderr, flush=True)
     server=HTTPServer(("127.0.0.1",PORT),Handler)
     print("MM-ConfigSwitcher listening on 127.0.0.1:"+str(PORT),flush=True)
     server.serve_forever()
@@ -471,7 +509,7 @@ def main():
         elif cmd=="recover":
             with locked():
                 cfg=settings();assert_installed(cfg)
-                print("Previous profile restored" if recover(cfg) else "No pending switch")
+                print(recover(cfg) or "No pending switch")
         elif cmd=="serve": serve()
         elif cmd=="password": print(TOKEN.read_text().strip())
         return 0

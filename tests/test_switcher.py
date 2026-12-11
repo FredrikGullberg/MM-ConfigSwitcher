@@ -89,5 +89,68 @@ class TestSwitcher(unittest.TestCase):
                 self.assertEqual(s.selected(),"sm")
                 self.assertFalse(s.PENDING.exists())
 
+    def test_recover_retains_healthy_selected_profile(self):
+        profiles={"dojo":{"config":"config/config.js"},"sm":{"config":"config/sm.js"}}
+        cfg={"profiles":profiles}
+        for name in ("dojo","sm"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                root=Path(d)
+                with patch.multiple(s,STATE=root,ENV=root/"active.env",PENDING=root/"pending.json"), \
+                     patch.object(s,"validate",side_effect=lambda c,n:profiles[n]), \
+                     patch.object(s,"service_state",return_value={"ActiveState":"active"}), \
+                     patch.object(s,"wait_ready",return_value=True), patch.object(s,"restart") as restart:
+                    s.atomic(s.ENV,s.profile_env(name,profiles[name]))
+                    s.put_json(s.PENDING,{"previous":"dojo","target":"sm"})
+                    self.assertIn("healthy profile retained",s.recover(cfg))
+                    restart.assert_not_called()
+                    self.assertEqual(s.selected(),name)
+                    self.assertFalse(s.PENDING.exists())
+
+    def test_recover_unhealthy_target_rolls_back(self):
+        profiles={"dojo":{"config":"config/config.js"},"sm":{"config":"config/sm.js"}}
+        cfg={"profiles":profiles}
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            with patch.multiple(s,STATE=root,ENV=root/"active.env",PENDING=root/"pending.json"), \
+                 patch.object(s,"validate",side_effect=lambda c,n:profiles[n]), \
+                 patch.object(s,"service_state",return_value={"ActiveState":"active"}), \
+                 patch.object(s,"wait_ready",return_value=False), patch.object(s,"restart") as restart:
+                s.atomic(s.ENV,s.profile_env("sm",profiles["sm"]))
+                s.put_json(s.PENDING,{"previous":"dojo","target":"sm"})
+                self.assertIn("Previous profile restored",s.recover(cfg))
+                restart.assert_called_once_with(cfg,profiles["dojo"])
+                self.assertFalse(s.PENDING.exists())
+
+    def test_recovery_failure_keeps_pending(self):
+        profiles={"dojo":{"config":"config/config.js"},"sm":{"config":"config/sm.js"}}
+        cfg={"profiles":profiles}
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            with patch.multiple(s,STATE=root,ENV=root/"active.env",PENDING=root/"pending.json"), \
+                 patch.object(s,"validate",side_effect=lambda c,n:profiles[n]), \
+                 patch.object(s,"service_state",return_value={"ActiveState":"failed"}), \
+                 patch.object(s,"restart",side_effect=s.SwitchError("test failure")):
+                s.atomic(s.ENV,s.profile_env("sm",profiles["sm"]))
+                s.put_json(s.PENDING,{"previous":"dojo","target":"sm"})
+                with self.assertRaises(s.SwitchError):
+                    s.recover(cfg)
+                self.assertTrue(s.PENDING.exists())
+
+    def test_activate_reconciles_pending_before_new_switch(self):
+        profiles={"dojo":{"config":"config/config.js"},"sm":{"config":"config/sm.js"}}
+        cfg={"profiles":profiles}
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            with patch.multiple(s,STATE=root,ENV=root/"active.env",PENDING=root/"pending.json"), \
+                 patch.object(s,"settings",return_value=cfg), patch.object(s,"assert_installed"), \
+                 patch.object(s,"validate",side_effect=lambda c,n:profiles[n]), \
+                 patch.object(s,"service_state",return_value={"ActiveState":"active"}), \
+                 patch.object(s,"wait_ready",return_value=True), patch.object(s,"restart") as restart:
+                s.atomic(s.ENV,s.profile_env("dojo",profiles["dojo"]))
+                s.put_json(s.PENDING,{"previous":"dojo","target":"sm"})
+                self.assertEqual(s.activate("sm"),"sm")
+                restart.assert_called_once_with(cfg,profiles["sm"])
+                self.assertFalse(s.PENDING.exists())
+
 if __name__=="__main__":
     unittest.main()

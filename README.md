@@ -111,3 +111,7 @@ python3 -m unittest discover -v
 Tests cover path checks, atomic writes, profile environment, successful switch and simulated failure with rollback. Real systemd, Wayland/Electron, web auth, and device startup are not covered by these unit tests. No runtime secrets or device profiles are stored in the repository.
 
 Reference: https://docs.magicmirror.builders/configuration/introduction.html
+
+### Automatic transaction recovery (0.1.3)
+
+A pending transaction is not proof of a reboot or failed service. On the next activation or switcher web-service startup, the switcher reconciles it under the existing exclusive lock. If the selected profile is validated, the EnvironmentFile matches exactly and the running service passes its normal stable startup checks, the journal is cleared without restarting MagicMirror. Otherwise the previous validated profile is restored once. If recovery fails or state does not match the transaction, the pending file is retained for diagnosis. The web service still starts after a failed recovery attempt. `mm-switch recover` now performs the same reconciliation rather than unconditionally rolling back. `mm-switch status` remains read-only. Normal explicit profile activation still restarts MagicMirror. Upgrade with `git pull --ff-only && bash install.sh` from the switcher repository; existing profiles remain intact.
