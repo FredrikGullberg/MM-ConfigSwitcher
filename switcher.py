@@ -20,7 +20,9 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs
 
-VERSION = "0.1.3"
+from transaction_log import emit, history, transaction
+
+VERSION = "0.1.4"
 STATE = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home()/".config"))) / "mm-configswitcher"
 USER_UNITS = STATE.parent / "systemd/user"
 CONFIG = STATE / "profiles.json"
@@ -167,26 +169,53 @@ def http_ready(port):
     finally:
         connection.close()
 
+def journal(event, **fields):
+    emit(STATE, event, **fields)
+
 def wait_ready(cfg, profile):
-    deadline = time.monotonic()+cfg.get("startup_timeout",45)
+    started = time.monotonic()
+    deadline = started+cfg.get("startup_timeout",45)
+    last_reason = None
     stable_since = None
     last = None
     while time.monotonic() < deadline:
         state = service_state(cfg)
         identity = (state.get("MainPID"),state.get("NRestarts"))
-        if state.get("ActiveState")=="active" and state.get("SubState")=="running" and identity[0] not in (None,"0") and profile_environment_matches(identity[0], selected(), profile) and http_ready(profile.get("health_port")):
+        if state.get("ActiveState")!="active" or state.get("SubState")!="running" or identity[0] in (None,"0"):
+            reason = "service_not_running"
+        elif not profile_environment_matches(identity[0], selected(), profile):
+            reason = "profile_environment_mismatch"
+        elif not http_ready(profile.get("health_port")):
+            reason = "http_not_ready"
+        else:
+            reason = "stabilizing"
+        if reason != last_reason or identity != last:
+            journal("health_state", reason=reason, elapsed_ms=round((time.monotonic()-started)*1000),
+                    pid=identity[0] if str(identity[0]).isdigit() else None,
+                    restarts=identity[1] if str(identity[1]).isdigit() else None)
+        last_reason = reason
+        if reason == "stabilizing":
             if last != identity or stable_since is None:
                 stable_since = time.monotonic()
             if time.monotonic()-stable_since >= cfg.get("stable_seconds",8):
+                journal("health_passed", elapsed_ms=round((time.monotonic()-started)*1000))
                 return True
         else:
             stable_since = None
         last = identity
         time.sleep(1)
+    journal("health_timeout", reason=last_reason, elapsed_ms=round((time.monotonic()-started)*1000))
     return False
 
 def restart(cfg, profile):
-    require(ctl("restart", cfg["service"]), "systemd restart failed")
+    journal("restart_started")
+    started=time.monotonic()
+    try:
+        require(ctl("restart", cfg["service"]), "systemd restart failed")
+    except Exception as exc:
+        journal("restart_failed", error_type=type(exc).__name__, elapsed_ms=round((time.monotonic()-started)*1000))
+        raise
+    journal("restart_command_completed", elapsed_ms=round((time.monotonic()-started)*1000))
     if not wait_ready(cfg, profile):
         raise SwitchError("MagicMirror did not pass startup health checks")
 
@@ -221,16 +250,37 @@ def pending_profiles(cfg):
 
 def rollback(cfg):
     previous, _ = pending_profiles(cfg)
-    profile = validate(cfg, previous)
-    atomic(ENV, profile_env(previous, profile))
-    restart(cfg, profile)
-    PENDING.unlink()
+    journal("rollback_started", previous=previous)
+    try:
+        profile = validate(cfg, previous)
+        atomic(ENV, profile_env(previous, profile))
+        restart(cfg, profile)
+        PENDING.unlink()
+    except Exception as exc:
+        journal("rollback_failed", error_type=type(exc).__name__)
+        raise
+    journal("rollback_completed", previous=previous)
     return "Previous profile restored: " + previous
 
 def recover(cfg):
     """Reconcile a transaction under the caller's lock, without restarting a healthy service."""
     if not PENDING.exists():
         return None
+    record = read_json(PENDING)
+    identifier = record.get("transaction") if isinstance(record,dict) else None
+    if not isinstance(identifier,str) or not re.fullmatch(r"[a-f0-9]{32}",identifier):
+        identifier = None
+    with transaction(identifier):
+        journal("recovery_started")
+        try:
+            result = reconcile(cfg)
+        except Exception as exc:
+            journal("recovery_failed", error_type=type(exc).__name__)
+            raise
+        journal("recovery_completed", selected=selected())
+        return result
+
+def reconcile(cfg):
     previous, target = pending_profiles(cfg)
     name = selected()
     if name not in (previous, target):
@@ -242,6 +292,7 @@ def recover(cfg):
     state = service_state(cfg)
     if state.get("ActiveState") in ("active", "activating") and wait_ready(cfg, profile):
         PENDING.unlink()
+        journal("healthy_profile_retained", profile=name)
         return "Pending transaction reconciled; healthy profile retained: " + name
     # Prefer the last confirmed profile after an incomplete or unhealthy switch.
     # This also starts it if the service has stopped. No unbounded retries.
@@ -253,23 +304,43 @@ def activate(name):
         assert_installed(cfg)
         if PENDING.exists():
             print("Automatic recovery: " + recover(cfg), file=sys.stderr, flush=True)
-        profile = validate(cfg, name)
-        previous = selected()
-        if previous not in cfg["profiles"]:
-            raise SwitchError("Unknown previous profile; refusing unsafe switch")
-        validate(cfg, previous)
-        put_json(PENDING, {"previous":previous,"target":name})
-        try:
-            atomic(ENV, profile_env(name, profile))
-            restart(cfg, profile)
-        except Exception as exc:
+        with transaction() as identifier:
+            started=time.monotonic()
+            previous=selected()
+            safe=lambda n:n if isinstance(n,str) and ID.fullmatch(n) and n in cfg["profiles"] else None
+            journal("switch_started", previous=safe(previous), target=safe(name))
+            stage="validation"
             try:
-                rollback(cfg)
-            except Exception as rollback_error:
-                raise SwitchError("Switch failed; rollback also failed. Pending record retained. Run recover after fixing service.") from rollback_error
-            raise SwitchError("Switch failed; previous profile restored.") from exc
-        PENDING.unlink()
-        return name
+                profile = validate(cfg, name)
+                if previous not in cfg["profiles"]:
+                    raise SwitchError("Unknown previous profile; refusing unsafe switch")
+                validate(cfg, previous)
+                journal("validation_passed")
+                stage="pending_write"
+                put_json(PENDING, {"previous":previous,"target":name,"transaction":identifier})
+                journal("pending_written")
+                stage="activation"
+                try:
+                    atomic(ENV, profile_env(name, profile))
+                    journal("environment_written")
+                    restart(cfg, profile)
+                except Exception as exc:
+                    journal("activation_failed", error_type=type(exc).__name__)
+                    stage="rollback"
+                    try:
+                        rollback(cfg)
+                    except Exception as rollback_error:
+                        raise SwitchError("Switch failed; rollback also failed. Pending record retained. Run recover after fixing service.") from rollback_error
+                    raise SwitchError("Switch failed; previous profile restored.") from exc
+                stage="commit"
+                PENDING.unlink()
+            except BaseException as exc:
+                journal("switch_failed", stage=stage, error_type=type(exc).__name__,
+                        pending=PENDING.exists(), elapsed_ms=round((time.monotonic()-started)*1000))
+                raise
+            journal("switch_completed", profile=name, elapsed_ms=round((time.monotonic()-started)*1000))
+            return name
+
 
 def initialize(args):
     with locked():
@@ -494,6 +565,9 @@ def main():
     switch.add_argument("id")
     check=commands.add_parser("check")
     check.add_argument("id")
+    hist=commands.add_parser("history",help="Show recent transaction events")
+    hist.add_argument("--limit",type=int,default=30)
+    hist.add_argument("--json",action="store_true",help="Print JSON lines")
     for cmd in ("install","uninstall","status","recover","serve","password"):
         commands.add_parser(cmd)
     args=parser.parse_args()
@@ -506,6 +580,21 @@ def main():
         elif cmd=="install": install()
         elif cmd=="uninstall": uninstall()
         elif cmd=="status": print(json.dumps(status(),indent=2,ensure_ascii=False))
+        elif cmd=="history":
+            if not 1<=args.limit<=10000:
+                raise SwitchError("History limit must be between 1 and 10000")
+            with locked():
+                records=history(STATE,args.limit)
+            if args.json:
+                for record in records:
+                    print(json.dumps(record,ensure_ascii=False))
+            elif not records:
+                print("No transaction history yet")
+            else:
+                for record in records:
+                    fields=" ".join(f"{k}={v}" for k,v in record.items()
+                                    if k not in ("timestamp","transaction","event"))
+                    print(f'{record.get("timestamp","")} {str(record.get("transaction") or "-")[:8]} {record.get("event","")} {fields}'.rstrip())
         elif cmd=="recover":
             with locked():
                 cfg=settings();assert_installed(cfg)

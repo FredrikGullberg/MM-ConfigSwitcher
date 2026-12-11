@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import switcher as s
+import transaction_log as log
 
 class TestSwitcher(unittest.TestCase):
     def test_relative_paths(self):
@@ -151,6 +152,35 @@ class TestSwitcher(unittest.TestCase):
                 self.assertEqual(s.activate("sm"),"sm")
                 restart.assert_called_once_with(cfg,profiles["sm"])
                 self.assertFalse(s.PENDING.exists())
+
+    def test_journal_rotation_and_history(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            with patch.object(log,"LIMIT",250), log.transaction("a"*32):
+                for i in range(8):
+                    log.emit(root,"test",index=i)
+            self.assertTrue((root/"transactions.jsonl.1").exists())
+            records=log.history(root,2)
+            self.assertEqual([r["index"] for r in records],[6,7])
+            self.assertEqual(records[-1]["transaction"],"a"*32)
+            for name in ("transactions.jsonl","transactions.jsonl.1"):
+                self.assertLessEqual((root/name).stat().st_size,250)
+                self.assertEqual((root/name).stat().st_mode & 0o777,0o600)
+
+    def test_journal_failure_is_nonfatal(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/"not-a-directory"
+            root.touch()
+            log.emit(root,"test")
+
+    def test_health_timeout_diagnosis(self):
+        with tempfile.TemporaryDirectory() as d:
+            with patch.object(s,"STATE",Path(d)), patch.object(s,"service_state",return_value={"ActiveState":"active","SubState":"running","MainPID":"12","NRestarts":"0"}), patch.object(s,"profile_environment_matches",return_value=False), patch.object(s,"time") as clock:
+                clock.monotonic.side_effect=[0,0,0,2,2]
+                self.assertFalse(s.wait_ready({"startup_timeout":1},{}))
+            records=log.history(Path(d))
+            self.assertEqual(records[-1]["event"],"health_timeout")
+            self.assertEqual(records[-1]["reason"],"profile_environment_mismatch")
 
 if __name__=="__main__":
     unittest.main()
